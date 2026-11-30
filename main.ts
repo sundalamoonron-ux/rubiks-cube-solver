@@ -4,6 +4,17 @@
 //   MAKEFUN_INPUT_DIR=... MAKEFUN_OUTPUT_DIR=... node main.ts   (local runs)
 // Determinism: every search budget is a node count, never the wall clock.
 // No randomness, no clock reads, no network, no files outside the repo.
+//
+// What makes this version stronger than a plain two-phase solver:
+//  - Phase-1 pruning uses three tables and takes their max: corner
+//    orientation + slice, edge orientation + slice, and corner orientation
+//    + edge orientation together (twistFlip). The third table is the
+//    standard Kociemba addition; it tightens the lower bound a lot on the
+//    cubes where twist and flip interact.
+//  - When phase 1 reaches the subgroup H but phase 2 fails there, the
+//    search keeps looking for other phase-1 paths at the same depth instead
+//    of abandoning the whole depth level (a bounded number of phase-2
+//    attempts per level, so one level cannot eat the whole budget).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -13,7 +24,7 @@ import { join } from 'node:path';
 // BASIC[f] is a clockwise quarter turn of face f, in the convention
 //   newPerm[slot] = oldPerm[BASIC[f].perm[slot]]
 //   newOri[slot]  = (oldOri[BASIC[f].perm[slot]] + BASIC[f].ori[slot]) % m
-// derived here from the cube's geometry (verified against the kit's model).
+// derived here from the cube's geometry.
 // ---------------------------------------------------------------------------
 const FACES = 'URFDLB';
 const BASIC_CP: number[][] = [
@@ -437,13 +448,15 @@ function buildMoveTables(): void {
 
 // ---------------------------------------------------------------------------
 // Pruning tables, generated at runtime by breadth-first search.
-//   twistSlicePrun[twist*495 + slice], flipSlicePrun[flip*495 + slice]:
+//   twistSlicePrun[twist*495 + slice], flipSlicePrun[flip*495 + slice],
+//   twistFlipPrun[twist*2048 + flip]:
 //     phase-1 distance lower bounds (0 = in the phase-2 subgroup H).
 //   cpermSlicePrun[cperm*24 + slice2], epermSlicePrun[eperm*24 + slice2]:
 //     phase-2 distance lower bounds.
 // ---------------------------------------------------------------------------
 let twistSlicePrun: Uint8Array;
 let flipSlicePrun: Uint8Array;
+let twistFlipPrun: Uint8Array;
 let cpermSlicePrun: Uint8Array;
 let epermSlicePrun: Uint8Array;
 
@@ -480,6 +493,7 @@ function bfsPair(sizeA: number, sizeB: number, moveA: Int16Array | Int32Array, m
 function buildPruningTables(): void {
   twistSlicePrun = bfsPair(2187, 495, twistMove, sliceMove, 18);
   flipSlicePrun = bfsPair(2048, 495, flipMove, sliceMove, 18);
+  twistFlipPrun = bfsPair(2187, 2048, twistMove, flipMove, 18);
   cpermSlicePrun = bfsPair(40320, 24, cpermMove, slice2Move, 10);
   epermSlicePrun = bfsPair(40320, 24, epermMove, slice2Move, 10);
 }
@@ -492,6 +506,11 @@ let nodesUsed = 0;
 let nodeLimit = 0;
 let searchAborted = false;
 let foundMoves: number[] | null = null;
+// Phase-2 attempts per phase-1 depth level. A failed phase-2 attempt does
+// not end the level: the search goes on looking for other phase-1 paths,
+// but the cap keeps one level from spending everything on phase-2 tries.
+let p2Attempts = 0;
+const P2_ATTEMPT_CAP = 10000;
 
 function opposite(face: number, other: number): boolean {
   return face + 3 === other || other + 3 === face;
@@ -531,19 +550,26 @@ function dfs1(
   tw: number, fl: number, sl: number, depth: number, d1limit: number, lastFace: number,
   path: number[], target: number, startCube: Cubie,
 ): boolean {
-  const h = Math.max(twistSlicePrun[tw * 495 + sl], flipSlicePrun[fl * 495 + sl]);
+  const h = Math.max(
+    twistSlicePrun[tw * 495 + sl],
+    flipSlicePrun[fl * 495 + sl],
+    twistFlipPrun[tw * 2048 + fl],
+  );
   if (h === 0) {
     // Phase-1 solved: build the phase-2 start coordinates and search.
     const c: Cubie = { cp: startCube.cp.slice(), co: startCube.co.slice(), ep: startCube.ep.slice(), eo: startCube.eo.slice() };
     for (let i = 0; i < depth; i++) applyMove(c, path[i]);
     const p2path = new Array<number>(target);
     foundMoves = null;
+    p2Attempts++;
     if (dfs2(cpermOf(c.cp), epermOf(c.ep), slice2Of(c.ep), 0, target - depth, -1, p2path)) {
       foundMoves = path.slice(0, depth).concat(foundMoves as number[]);
       return true;
     }
     if (searchAborted) return false;
-    return false;
+    if (p2Attempts >= P2_ATTEMPT_CAP) return false;
+    // Phase 2 failed here: keep searching phase 1 from this state instead
+    // of abandoning the whole d1 level (fall through to the move loop).
   }
   if (depth === d1limit || depth + h > d1limit) return false;
   for (let m = 0; m < 18; m++) {
@@ -577,10 +603,15 @@ function searchCube(cube: Cubie, target: number, budget: number): SearchOutcome 
   const tw0 = twistOf(cube.co);
   const fl0 = flipOf(cube.eo);
   const sl0 = sliceOf(cube.ep);
-  const h0 = Math.max(twistSlicePrun[tw0 * 495 + sl0], flipSlicePrun[fl0 * 495 + sl0]);
+  const h0 = Math.max(
+    twistSlicePrun[tw0 * 495 + sl0],
+    flipSlicePrun[fl0 * 495 + sl0],
+    twistFlipPrun[tw0 * 2048 + fl0],
+  );
   const maxD1 = Math.min(target, MAX_D1);
   const path = new Array<number>(target);
   for (let d1 = h0; d1 <= maxD1; d1++) {
+    p2Attempts = 0;
     if (dfs1(tw0, fl0, sl0, 0, d1, -1, path, target, cube)) break;
     if (searchAborted) break;
   }
@@ -594,7 +625,7 @@ function searchCube(cube: Cubie, target: number, budget: number): SearchOutcome 
 // whatever budget is left when its turn comes.
 // ---------------------------------------------------------------------------
 const FIRST_TARGET = 22;
-const TOTAL_NODE_BUDGET = 400000000;
+const TOTAL_NODE_BUDGET = 320000000;
 
 function solveCube(cube: Cubie, budget: number): { moves: number[] | null; nodes: number } {
   let best: number[] | null = null;
@@ -603,7 +634,11 @@ function solveCube(cube: Cubie, budget: number): { moves: number[] | null; nodes
   const tw0 = twistOf(cube.co);
   const fl0 = flipOf(cube.eo);
   const sl0 = sliceOf(cube.ep);
-  const lowerBound = Math.max(twistSlicePrun[tw0 * 495 + sl0], flipSlicePrun[fl0 * 495 + sl0]);
+  const lowerBound = Math.max(
+    twistSlicePrun[tw0 * 495 + sl0],
+    flipSlicePrun[fl0 * 495 + sl0],
+    twistFlipPrun[tw0 * 2048 + fl0],
+  );
   for (;;) {
     if (used >= budget) break;
     const r = searchCube(cube, target, budget - used);
