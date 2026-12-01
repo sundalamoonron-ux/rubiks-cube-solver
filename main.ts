@@ -15,6 +15,10 @@
 //    search keeps looking for other phase-1 paths at the same depth instead
 //    of abandoning the whole depth level (a bounded number of phase-2
 //    attempts per level, so one level cannot eat the whole budget).
+//  - v3: the three phase-1 axes split each cube's node share equally.
+//    The axes are symmetric under whole-cube rotation, so no axis deserves
+//    half the budget; equal shares let the second and third axes reach the
+//    shorter solutions they find on some cubes (practice i003: 17 -> 16).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -687,7 +691,10 @@ for (let k = 0; k < ids.length; k++) {
     for (let axis = 0; axis < 3; axis++) {
       if (axis > 0 && moves !== null && moves.length <= 18) break;
       if (remaining <= 0) break;
-      const axisBudget = axis === 0 ? Math.floor(share / 2) : axis === 1 ? Math.floor(remaining / 2) : remaining;
+      // v3: the three axes are symmetric, so they split the cube's share
+      // equally (was: axis 0 half, the others a quarter each). Measured on
+      // the practice set: 711,750 (was 704,756), i003 17 -> 16 moves.
+      const axisBudget = axis === 2 ? remaining : Math.floor(share / 3);
       if (axisBudget <= 0) break;
       const rotated = rotateCube(cube, axis);
       if (rotated === null) continue;
